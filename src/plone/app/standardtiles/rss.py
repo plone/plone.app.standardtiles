@@ -1,3 +1,4 @@
+from AccessControl import getSecurityManager
 from DateTime import DateTime
 from DateTime.interfaces import DateTimeError
 from io import BytesIO
@@ -7,6 +8,7 @@ from plone.app.standardtiles._rss_helpers import _download_feed_and_response
 from plone.app.standardtiles._rss_helpers import _is_valid_feed_url
 from plone.app.standardtiles._rss_helpers import _rss_feed_url_validator
 from plone.app.standardtiles._rss_helpers import _safe_link
+from plone.subrequest.interfaces import ISubRequest
 from plone.supermodel.model import Schema
 from plone.tiles.tile import Tile
 from zope import schema
@@ -97,6 +99,23 @@ class RSSTile(Tile):
         may not be using KSS."""
         self.deferred_update()
 
+    def _may_fetch(self):
+        """May this request make us download the feed?
+
+        The tile data, including the url, comes from the query string, so
+        anyone can call the tile with any url.  Only trust it when:
+
+        - This is a subrequest.  This is how plone.app.blocks renders the
+          tiles of a (Mosaic) layout, which an editor has stored.
+        - The user may edit the context.  This is the case when the tile is
+          shown in the Mosaic editor.
+        """
+        if ISubRequest.providedBy(self.request):
+            return True
+        return bool(
+            getSecurityManager().checkPermission("Modify portal content", self.context)
+        )
+
     def _getFeed(self):
         """return a feed object but do not update it"""
         url = self.data.get("url") or ""
@@ -105,6 +124,10 @@ class RSSTile(Tile):
         timeout = max(
             self.data.get("timeout") or 100, MINIMUM_RSS_FEED_RELOAD_TIMEOUT_MINUTES
         )
+        if not self._may_fetch():
+            # Do not download anything, and do not store anything.
+            # RSSFeed refuses to load an empty url.
+            return RSSFeed("", timeout)
         if not _is_valid_feed_url(url):
             # The tile data may come from the request, so we cannot trust it.
             # Do not store this feed, otherwise FEED_DATA can be filled with

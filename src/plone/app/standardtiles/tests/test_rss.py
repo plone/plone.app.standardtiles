@@ -4,7 +4,12 @@ from http.server import HTTPServer
 from plone.app.standardtiles import _rss_helpers
 from plone.app.standardtiles import rss
 from plone.app.standardtiles.testing import PASTANDARDTILES_INTEGRATION_TESTING
+from plone.app.testing import logout
+from plone.app.testing import setRoles
+from plone.app.testing import TEST_USER_ID
+from plone.subrequest.interfaces import ISubRequest
 from unittest import mock
+from zope.interface import alsoProvides
 from zope.interface import Invalid
 
 import os
@@ -153,6 +158,8 @@ class TestRSSTile(unittest.TestCase):
     def setUp(self):
         self.portal = self.layer["portal"]
         self.request = self.layer["request"]
+        # An editor may let the tile download a feed.
+        setRoles(self.portal, TEST_USER_ID, ["Editor"])
         rss.FEED_DATA.clear()
 
     def tearDown(self):
@@ -164,6 +171,54 @@ class TestRSSTile(unittest.TestCase):
         tile.id = "unique"
         tile.data.update(data)
         return tile
+
+    def test_anonymous(self):
+        logout()
+        with mock_download(EVIL_FEED) as download:
+            tile = self.get_tile(url="https://example.org/RSS", count=5, timeout=100)
+            tile.update()
+            self.assertFalse(tile.enabled)
+            self.assertEqual(tile.items, [])
+        download.assert_not_called()
+        self.assertEqual(rss.FEED_DATA, {})
+
+    def test_member(self):
+        """A Member who cannot edit the context cannot make us download."""
+        setRoles(self.portal, TEST_USER_ID, ["Member"])
+        with mock_download(EVIL_FEED) as download:
+            tile = self.get_tile(url="https://example.org/RSS", count=5, timeout=100)
+            tile.update()
+            self.assertFalse(tile.enabled)
+        download.assert_not_called()
+        self.assertEqual(rss.FEED_DATA, {})
+
+    def test_anonymous_subrequest(self):
+        """A layout is rendered with subrequests: anonymous can see the feed."""
+        logout()
+        alsoProvides(self.request, ISubRequest)
+        with mock_download(EVIL_FEED) as download:
+            tile = self.get_tile(url="https://example.org/RSS", count=5, timeout=100)
+            tile.update()
+            self.assertTrue(tile.enabled)
+            self.assertEqual(tile.title, "Evil feed")
+        download.assert_called_once()
+
+    def test_anonymous_real_subrequest(self):
+        """Render the tile like plone.app.blocks does: with a subrequest."""
+        from plone.subrequest import subrequest
+        from urllib.parse import quote
+
+        logout()
+        url = (
+            "/".join(self.portal.getPhysicalPath())
+            + "/@@plone.app.standardtiles.rss/unique?url="
+            + quote("https://example.org/RSS")
+        )
+        with mock_download(EVIL_FEED) as download:
+            response = subrequest(url)
+        download.assert_called_once()
+        self.assertEqual(response.status, 200)
+        self.assertIn("Evil feed", response.getBody().decode())
 
     def test_invalid_url_is_not_stored(self):
         with mock_download(b"") as download:

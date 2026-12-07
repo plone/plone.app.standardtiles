@@ -2,4 +2,6 @@ Security: RSS tile: validate the feed url and the links in the feed, and downloa
 When downloading, only connect to public IP addresses: a host name may pass the url validator, but still resolve to an internal address.
 Also limit the number of feeds kept in memory, and fix the reload timeout so the feed is not downloaded again on every request.
 The reload timeout must be at least 5 minutes, configurable with environment variable ``MINIMUM_RSS_FEED_RELOAD_TIMEOUT_MINUTES``.
+Only download the feed when the tile is rendered in a subrequest, as part of a layout, or when the user may edit the context.
+Anonymous visitors can no longer call the tile directly with a url of their choice.
 [maurits]
