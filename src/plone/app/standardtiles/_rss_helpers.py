@@ -8,11 +8,24 @@ it from there.
 from html import unescape
 from logging import getLogger
 from plone.app.standardtiles import PloneMessageFactory as _
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError
+from urllib3.exceptions import NameResolutionError
+from urllib3.exceptions import NewConnectionError
+from urllib3.util.connection import allowed_gai_family
+from urllib3.util.connection import create_connection
 from urllib.parse import urlsplit
 from zope.interface import Invalid
 
+import ipaddress
 import os
 import requests
+import socket
+import sys
 
 # Try downloading at most this amount of bytes:
 MAXIMUM_RSS_FEED_SIZE_BYTES = int(os.getenv("MAXIMUM_RSS_FEED_SIZE_BYTES", 1000000))
@@ -145,6 +158,126 @@ def _safe_link(link):
     return link
 
 
+def _is_allowed_address(address):
+    """Is this IP address one that we may connect to?
+
+    Only allow global addresses, so no loopback, private, link-local (which
+    includes the cloud metadata service on 169.254.169.254), shared, reserved
+    or multicast addresses.
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        # For example an IPv6 address with a scope id, like "fe80::1%eth0".
+        # Such addresses are link-local anyway.
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        # "::ffff:127.0.0.1" is 127.0.0.1.  Older Pythons do not check this.
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+class ForbiddenAddressError(NewConnectionError):
+    """The host resolves to an address that we do not want to connect to."""
+
+
+class _GlobalOnlyConnectionMixin:
+    """Mixin for urllib3 connections that only connect to global addresses.
+
+    Checking the host name in the url is not enough: the DNS of any domain
+    can point to an internal address.  So we check the addresses that
+    the host name resolves to, at the moment we connect, and then connect to
+    exactly the address that we checked.  So this costs no extra DNS lookup,
+    and the name cannot resolve to a different address in between.
+
+    TLS is not affected: the certificate is still checked against the host
+    name from the url.
+    """
+
+    def _new_conn(self):
+        host = self._dns_host
+        if host.startswith("["):
+            host = host.strip("[]")
+        try:
+            infos = socket.getaddrinfo(
+                host, self.port, allowed_gai_family(), socket.SOCK_STREAM
+            )
+        except socket.gaierror as e:
+            raise NameResolutionError(self.host, self, e) from e
+        addresses = [info[4][0] for info in infos]
+        if not addresses:
+            raise NewConnectionError(self, f"Could not resolve {self.host}")
+        forbidden = [
+            address for address in addresses if not _is_allowed_address(address)
+        ]
+        if forbidden:
+            # Refuse the host if any of its addresses is forbidden.
+            raise ForbiddenAddressError(
+                self,
+                f"Refusing to connect to {self.host}: it resolves to "
+                f"non-public address(es) {', '.join(forbidden)}",
+            )
+        err = None
+        for address in addresses:
+            try:
+                # This is an IP address, so this does no new DNS lookup.
+                sock = create_connection(
+                    (address, self.port),
+                    self.timeout,
+                    source_address=self.source_address,
+                    socket_options=self.socket_options,
+                )
+            except TimeoutError as e:
+                err = ConnectTimeoutError(
+                    self,
+                    f"Connection to {self.host} timed out. "
+                    f"(connect timeout={self.timeout})",
+                )
+                err.__cause__ = e
+            except OSError as e:
+                err = NewConnectionError(
+                    self, f"Failed to establish a new connection: {e}"
+                )
+                err.__cause__ = e
+            else:
+                sys.audit("http.client.connect", self, self.host, self.port)
+                return sock
+        raise err
+
+
+class _GlobalOnlyHTTPConnection(_GlobalOnlyConnectionMixin, HTTPConnection):
+    pass
+
+
+class _GlobalOnlyHTTPSConnection(_GlobalOnlyConnectionMixin, HTTPSConnection):
+    pass
+
+
+class _GlobalOnlyHTTPConnectionPool(HTTPConnectionPool):
+    ConnectionCls = _GlobalOnlyHTTPConnection
+
+
+class _GlobalOnlyHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _GlobalOnlyHTTPSConnection
+
+
+class _GlobalOnlyAdapter(HTTPAdapter):
+    """Transport adapter for requests that only connects to global addresses.
+
+    When a proxy is configured, for example with the HTTPS_PROXY environment
+    variable, requests uses a different pool manager, and we do not check
+    anything: the connection then goes to the proxy, which may well be on a
+    private address.  Filtering is the job of the proxy then.
+    """
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _GlobalOnlyHTTPConnectionPool,
+            "https": _GlobalOnlyHTTPSConnectionPool,
+        }
+
+
 def _download_feed_and_response(url, limit=MAXIMUM_RSS_FEED_SIZE_BYTES, headers=None):
     """Download an RSS feed from a url.
 
@@ -165,9 +298,22 @@ def _download_feed_and_response(url, limit=MAXIMUM_RSS_FEED_SIZE_BYTES, headers=
     # Don't allow redirects.  Otherwise that could circumvent our url validator.
     # A connect and read timeout of slightly more than 3 seconds is recommended.
     # See https://docs.python-requests.org/en/latest/user/advanced/#timeouts
-    response = requests.get(
-        url, stream=True, allow_redirects=False, timeout=3.5, headers=headers
-    )
+    # Only connect to global IP addresses.  The url validator only checks
+    # the host name, which may still resolve to an internal address.
+    with requests.Session() as session:
+        adapter = _GlobalOnlyAdapter(max_retries=0)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        return _read_response(
+            session.get(
+                url, stream=True, allow_redirects=False, timeout=3.5, headers=headers
+            ),
+            limit,
+        )
+
+
+def _read_response(response, limit):
+    """Read the content of a streaming response, with a size limit."""
     response.raise_for_status()
     chunk = b""
     if response.status_code == 304:

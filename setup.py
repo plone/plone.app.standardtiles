@@ -45,6 +45,7 @@ setup(
         "plone.subrequest",
         "plone.tiles>=1.8.0",
         "requests",
+        "urllib3>=2",
         "setuptools",
         "Zope",
     ],
