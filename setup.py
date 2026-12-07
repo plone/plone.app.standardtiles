@@ -37,6 +37,7 @@ setup(
     zip_safe=False,
     python_requires=">=3.10,<3.14",
     install_requires=[
+        "feedparser",
         "plone.api>=2.3.0",
         "plone.app.blocks",
         "plone.app.tiles>=4.0.0",

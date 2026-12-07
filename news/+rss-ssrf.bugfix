@@ -1,0 +1,4 @@
+Security: RSS tile: validate the feed url and the links in the feed, and download the feed with a size limit and timeout, as the RSS portlet in ``plone.app.portlets`` does.
+Also limit the number of feeds kept in memory, and fix the reload timeout so the feed is not downloaded again on every request.
+The reload timeout must be at least 5 minutes, configurable with environment variable ``MINIMUM_RSS_FEED_RELOAD_TIMEOUT_MINUTES``.
+[maurits]

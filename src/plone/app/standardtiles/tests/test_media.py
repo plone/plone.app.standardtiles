@@ -184,25 +184,43 @@ class ContentTileTests(TestCase):
 
     def test_rss_tile(self):
         """This tile shows the first five items in a RSS feed."""
-        # Use the RSS stored in the test directory, this way we don't have an
-        # external dependency.
+        from plone.app.standardtiles import rss
+        from unittest import mock
+
+        dirname = os.path.dirname(test_dir.__file__)
+        with open(os.path.join(dirname, "RSS.xml"), "rb") as myfile:
+            data = myfile.read()
+        response = mock.Mock(status_code=200, headers={})
+        # Do not make a real request, but serve the RSS stored in the test
+        # directory, this way we don't have an external dependency.
+        with mock.patch.object(
+            rss, "_download_feed_and_response", return_value=(data, response)
+        ) as download:
+            self.unprivileged_browser.open(
+                self.portalURL
+                + "/@@plone.app.standardtiles.rss/unique?url="
+                + quote("https://example.org/RSS")
+                + "&portlet_title=TEST_RSS_TILE"
+            )
+        download.assert_called_once()
+        self.assertIn("TEST_RSS_TILE", self.unprivileged_browser.contents)
+        self.assertIn(
+            ' href="http://localhost:55440/plone/doc-one"',
+            self.unprivileged_browser.contents,
+        )
+
+    def test_rss_tile_file_url(self):
+        """We must not read files from the file system."""
         dirname = os.path.dirname(test_dir.__file__)
         path = "file://{}".format(os.path.join(dirname, "RSS.xml"))
-
-        # Create the RSS tile, with the local RSS URI:
         self.unprivileged_browser.open(
             self.portalURL
             + "/@@plone.app.standardtiles.rss/unique?url="
             + quote(path)
             + "&portlet_title=TEST_RSS_TILE"
         )
-
-        self.assertIn("TEST_RSS_TILE", self.unprivileged_browser.contents)
-
-        self.assertIn(
-            ' href="http://localhost:55440/plone/doc-one"',
-            self.unprivileged_browser.contents,
-        )
+        self.assertNotIn("TEST_RSS_TILE", self.unprivileged_browser.contents)
+        self.assertNotIn("doc-one", self.unprivileged_browser.contents)
 
     def test_html_tile_unicode(self):
         tile = HTMLTile(self.portal, self.layer["request"])

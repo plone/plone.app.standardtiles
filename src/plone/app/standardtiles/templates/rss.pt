@@ -14,6 +14,7 @@
         <a class="tile"
            href=""
            tal:content="view/title"
+           tal:omit-tag="not:view/siteurl"
            tal:attributes="
              href view/siteurl;
            "
@@ -57,7 +58,7 @@
         </dd>
       </tal:rss>
       <dd class="footer rss-more"
-          tal:condition="view/feedAvailable"
+          tal:condition="python:view.feedAvailable and view.siteurl"
       >
         <a href=""
            tal:attributes="
