@@ -182,6 +182,14 @@ class ContentTileTests(TestCase):
         self.browser.getLink(index=1).click()
         self.assertEqual(self.browser.contents, "Foobar!")
 
+    def rss_tile_url(self, url):
+        return (
+            self.portalURL
+            + "/@@plone.app.standardtiles.rss/unique?url="
+            + quote(url)
+            + "&portlet_title=TEST_RSS_TILE"
+        )
+
     def test_rss_tile(self):
         """This tile shows the first five items in a RSS feed."""
         from plone.app.standardtiles import rss
@@ -193,34 +201,40 @@ class ContentTileTests(TestCase):
         response = mock.Mock(status_code=200, headers={})
         # Do not make a real request, but serve the RSS stored in the test
         # directory, this way we don't have an external dependency.
+        # The editor may see it directly, like in the Mosaic editor.
         with mock.patch.object(
             rss, "_download_feed_and_response", return_value=(data, response)
         ) as download:
-            self.unprivileged_browser.open(
-                self.portalURL
-                + "/@@plone.app.standardtiles.rss/unique?url="
-                + quote("https://example.org/RSS")
-                + "&portlet_title=TEST_RSS_TILE"
-            )
+            self.browser.open(self.rss_tile_url("https://example.org/RSS"))
         download.assert_called_once()
-        self.assertIn("TEST_RSS_TILE", self.unprivileged_browser.contents)
+        self.assertIn("TEST_RSS_TILE", self.browser.contents)
         self.assertIn(
             ' href="http://localhost:55440/plone/doc-one"',
-            self.unprivileged_browser.contents,
+            self.browser.contents,
         )
+
+    def test_rss_tile_anonymous(self):
+        """Anonymous users cannot make us download a feed.
+
+        They only see the feed when the tile is rendered in a subrequest,
+        as part of a layout.  See test_rss.py.
+        """
+        from plone.app.standardtiles import rss
+        from unittest import mock
+
+        with mock.patch.object(rss, "_download_feed_and_response") as download:
+            self.unprivileged_browser.open(self.rss_tile_url("https://example.org/RSS"))
+        download.assert_not_called()
+        self.assertNotIn("TEST_RSS_TILE", self.unprivileged_browser.contents)
 
     def test_rss_tile_file_url(self):
         """We must not read files from the file system."""
         dirname = os.path.dirname(test_dir.__file__)
         path = "file://{}".format(os.path.join(dirname, "RSS.xml"))
-        self.unprivileged_browser.open(
-            self.portalURL
-            + "/@@plone.app.standardtiles.rss/unique?url="
-            + quote(path)
-            + "&portlet_title=TEST_RSS_TILE"
-        )
-        self.assertNotIn("TEST_RSS_TILE", self.unprivileged_browser.contents)
-        self.assertNotIn("doc-one", self.unprivileged_browser.contents)
+        # Not even an editor.
+        self.browser.open(self.rss_tile_url(path))
+        self.assertNotIn("TEST_RSS_TILE", self.browser.contents)
+        self.assertNotIn("doc-one", self.browser.contents)
 
     def test_html_tile_unicode(self):
         tile = HTMLTile(self.portal, self.layer["request"])
