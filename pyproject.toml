@@ -39,6 +39,7 @@ maintainers = [
 ]
 dependencies = [
     "Zope",
+    "feedparser",
     "plone.api>=2.3.0",
     "plone.app.blocks",
     "plone.app.tiles>=4.0.0",
