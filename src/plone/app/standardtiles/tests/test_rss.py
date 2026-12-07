@@ -1,3 +1,6 @@
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler
+from http.server import HTTPServer
 from plone.app.standardtiles import _rss_helpers
 from plone.app.standardtiles import rss
 from plone.app.standardtiles.testing import PASTANDARDTILES_INTEGRATION_TESTING
@@ -6,6 +9,9 @@ from zope.interface import Invalid
 
 import os
 import plone.app.standardtiles.tests as test_dir
+import requests
+import socket
+import threading
 import time
 import unittest
 
@@ -209,3 +215,123 @@ class TestRSSTile(unittest.TestCase):
         self.assertIn("Evil item", result)
         self.assertIn("https://example.org/good", result)
         self.assertNotIn("javascript", result)
+
+
+class FeedHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.hosts.append(self.headers["Host"])
+        self.send_response(200)
+        self.send_header("Content-Type", "application/rss+xml")
+        self.send_header("Content-Length", str(len(EVIL_FEED)))
+        self.end_headers()
+        self.wfile.write(EVIL_FEED)
+
+    def log_message(self, *args):
+        pass
+
+
+@contextmanager
+def local_server():
+    """Run an http server on 127.0.0.1, on a free port."""
+    server = HTTPServer(("127.0.0.1", 0), FeedHandler)
+    server.hosts = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@contextmanager
+def fake_dns(mapping):
+    """Let some host names resolve to the given IP addresses."""
+    real_getaddrinfo = socket.getaddrinfo
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        if host in mapping:
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))
+                for address in mapping[host]
+            ]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    with mock.patch.object(socket, "getaddrinfo", getaddrinfo):
+        yield
+
+
+class TestAddressCheck(unittest.TestCase):
+    def test_is_allowed_address(self):
+        check = _rss_helpers._is_allowed_address
+        for address in (
+            "8.8.8.8",
+            "151.101.1.69",
+            "2a04:4e42::645",
+        ):
+            self.assertTrue(check(address), address)
+        for address in (
+            "127.0.0.1",
+            "127.1.2.3",
+            "0.0.0.0",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "fe80::1%eth0",
+            "fc00::1",
+            "fd00:ec2::254",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "not an address",
+        ):
+            self.assertFalse(check(address), address)
+
+    def test_refuse_host_with_internal_address(self):
+        """A host name may resolve to an internal address: refuse it."""
+        with local_server() as server:
+            port = server.server_address[1]
+            url = f"http://feed.example.org:{port}/feed"
+            with fake_dns({"feed.example.org": ["127.0.0.1"]}):
+                with self.assertRaises(requests.exceptions.ConnectionError) as cm:
+                    _rss_helpers._download_feed_and_response(url)
+            self.assertIn("non-public", str(cm.exception))
+            self.assertEqual(server.hosts, [])
+
+    def test_refuse_host_with_one_internal_address(self):
+        with local_server() as server:
+            port = server.server_address[1]
+            url = f"http://feed.example.org:{port}/feed"
+            with fake_dns({"feed.example.org": ["8.8.8.8", "127.0.0.1"]}):
+                with self.assertRaises(requests.exceptions.ConnectionError):
+                    _rss_helpers._download_feed_and_response(url)
+            self.assertEqual(server.hosts, [])
+
+    def test_connect_to_checked_address(self):
+        """We connect to the address that we checked, with the original host."""
+        with local_server() as server:
+            port = server.server_address[1]
+            url = f"http://feed.example.org:{port}/feed"
+            with fake_dns({"feed.example.org": ["127.0.0.1"]}):
+                with mock.patch.object(
+                    _rss_helpers, "_is_allowed_address", return_value=True
+                ):
+                    contents, response = _rss_helpers._download_feed_and_response(url)
+            self.assertEqual(contents, EVIL_FEED)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(server.hosts, [f"feed.example.org:{port}"])
+
+    def test_feed_with_internal_address(self):
+        with local_server() as server:
+            with fake_dns({"feed.example.org": ["127.0.0.1"]}):
+                feed = rss.RSSFeed("http://feed.example.org/feed", 10)
+                self.assertFalse(feed.update())
+            self.assertEqual(server.hosts, [])
+        self.assertTrue(feed.update_failed)
+        self.assertFalse(feed.ok)
