@@ -1,4 +1,5 @@
 from plone.app.standardtiles import _PMF as _
+from plone.app.standardtiles.utils import is_untrusted_post
 from plone.i18n.normalizer.interfaces import IIDNormalizer
 from plone.supermodel.model import Schema
 from plone.tiles import Tile
@@ -49,4 +50,7 @@ class RawEmbedTile(Tile):
 
     @property
     def html_snippet(self):
+        if is_untrusted_post(self.request):
+            # This may come from the request.  See is_untrusted_post.
+            return ""
         return self.data.get("html_snippet")

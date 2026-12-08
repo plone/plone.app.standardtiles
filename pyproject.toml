@@ -60,6 +60,7 @@ test = [
     "plone.app.dexterity",
     "plone.app.discussion",
     "plone.app.testing",
+    "plone.restapi",
 ]
 attachment = ["plone.formwidget.multifile>=2.0"]
 

@@ -395,6 +395,25 @@ class ExistingContentTileTests(TestCase):
 
         transaction.commit()
 
+        # A view that is not in the "Available Content Views" vocabulary
+        # is not used.
+        self.unprivileged_browser.open(
+            "{portal_url}/@@plone.app.standardtiles.existingcontent/unique?"
+            "content_uid={page_uuid}&show_text=True&view_template="
+            "custom_existingcontent_layout_content_core_macro".format(
+                portal_url=self.portalURL, page_uuid=page_uuid
+            )
+        )
+        self.assertNotIn("This is a custom layout", self.unprivileged_browser.contents)
+
+        # Make the custom views available.
+        registry = queryUtility(IRegistry)
+        registry["plone.app.standardtiles.content_views"] = {
+            "custom_existingcontent_layout_content_core_macro": "Content core",
+            "custom_existingcontent_layout_main_macro": "Main",
+        }
+        transaction.commit()
+
         # default layout
         self.unprivileged_browser.open(
             "{portal_url}/@@plone.app.standardtiles.existingcontent/unique?"
