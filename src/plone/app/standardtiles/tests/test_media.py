@@ -115,8 +115,10 @@ class ContentTileTests(TestCase):
             + quote(tile_title),
         )
         contents = self.unprivileged_browser.contents
-        self.assertTrue(tile_title in contents)
-        self.assertTrue(html_snippet in contents)
+        self.assertIn("tile-id-hello", contents)
+        # The snippet is not taken from the request, not even from a POST.
+        # A layout renders the tile with a subrequest: see test_tile_security.
+        self.assertNotIn(html_snippet, contents)
 
     def test_navigation_tile(self):
         """The navigation tree tile displays a navigation tree for the context

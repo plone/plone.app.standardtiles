@@ -55,6 +55,7 @@ setup(
             "plone.app.dexterity",
             "plone.app.discussion",
             "lxml",
+            "plone.restapi",
         ],
         "attachment": [
             "plone.formwidget.multifile>=2.0",
