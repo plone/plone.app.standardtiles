@@ -273,13 +273,49 @@ class TestRSSTile(unittest.TestCase):
 
 
 class FeedHandler(BaseHTTPRequestHandler):
+    """Serve the evil feed, or what the routes of the server say.
+
+    A route is a function that gets the handler.
+    """
+
+    protocol_version = "HTTP/1.1"
+
     def do_GET(self):
         self.server.hosts.append(self.headers["Host"])
+        self.server.paths.append(self.path)
+        route = self.server.routes.get(self.path)
+        if route is not None:
+            route(self)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "application/rss+xml")
         self.send_header("Content-Length", str(len(EVIL_FEED)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(EVIL_FEED)
+
+    def send_chunked(self, data, chunk_size):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/rss+xml")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        for start in range(0, len(data), chunk_size):
+            chunk = data[start : start + chunk_size]
+            try:
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+            except OSError:
+                # The client stopped reading.
+                return
+            self.server.sent += len(chunk)
+        self.wfile.write(b"0\r\n\r\n")
+
+    def send_redirect(self, location):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
 
     def log_message(self, *args):
         pass
@@ -290,6 +326,9 @@ def local_server():
     """Run an http server on 127.0.0.1, on a free port."""
     server = HTTPServer(("127.0.0.1", 0), FeedHandler)
     server.hosts = []
+    server.paths = []
+    server.routes = {}
+    server.sent = 0
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -390,3 +429,114 @@ class TestAddressCheck(unittest.TestCase):
             self.assertEqual(server.hosts, [])
         self.assertTrue(feed.update_failed)
         self.assertFalse(feed.ok)
+
+
+class TestDownload(unittest.TestCase):
+    """Test downloading from a local server.
+
+    The address check refuses 127.0.0.1, so we switch it off.  We call the
+    download function directly, because the url validator refuses ports.
+    """
+
+    def setUp(self):
+        patcher = mock.patch.object(
+            _rss_helpers, "_is_allowed_address", return_value=True
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_chunked(self):
+        """Read all chunks, not only the last one."""
+        data = EVIL_FEED * 30
+        with local_server() as server:
+            port = server.server_address[1]
+            server.routes["/feed"] = lambda handler: handler.send_chunked(data, 1024)
+            contents, response = _rss_helpers._download_feed_and_response(
+                f"http://127.0.0.1:{port}/feed"
+            )
+        self.assertEqual(contents, data)
+        self.assertEqual(response.status_code, 200)
+
+    def test_chunked_too_large(self):
+        """The size limit holds for chunked responses."""
+        chunk_size = 1024
+        data = b"x" * chunk_size * 1000
+        with local_server() as server:
+            port = server.server_address[1]
+            server.routes["/feed"] = lambda handler: handler.send_chunked(
+                data, chunk_size
+            )
+            with self.assertRaises(ValueError):
+                _rss_helpers._download_feed_and_response(
+                    f"http://127.0.0.1:{port}/feed", limit=10 * chunk_size
+                )
+        # We may read a bit more than the limit, and the server may send a
+        # bit more than we read, but certainly not everything.
+        self.assertLess(server.sent, len(data) / 2)
+
+    def test_redirect_to_refused_url(self):
+        with local_server() as server:
+            port = server.server_address[1]
+            server.routes["/feed"] = lambda handler: handler.send_redirect(
+                "http://localhost/feed"
+            )
+            with self.assertRaises(ValueError):
+                _rss_helpers._download_feed_and_response(
+                    f"http://127.0.0.1:{port}/feed"
+                )
+        self.assertEqual(server.paths, ["/feed"])
+
+    def test_redirect(self):
+        """Follow a redirect to a url that the validator accepts."""
+        with local_server() as server:
+            port = server.server_address[1]
+            server.routes["/old"] = lambda handler: handler.send_redirect("/feed")
+            with mock.patch.object(
+                _rss_helpers, "_is_valid_feed_url", return_value=True
+            ) as validator:
+                contents, response = _rss_helpers._download_feed_and_response(
+                    f"http://127.0.0.1:{port}/old"
+                )
+        self.assertEqual(contents, EVIL_FEED)
+        self.assertEqual(server.paths, ["/old", "/feed"])
+        # The relative location is checked as a full url.
+        validator.assert_called_once_with(f"http://127.0.0.1:{port}/feed")
+
+    def test_too_many_redirects(self):
+        with local_server() as server:
+            port = server.server_address[1]
+            server.routes["/feed"] = lambda handler: handler.send_redirect("/feed")
+            with mock.patch.object(
+                _rss_helpers, "_is_valid_feed_url", return_value=True
+            ):
+                with self.assertRaises(ValueError):
+                    _rss_helpers._download_feed_and_response(
+                        f"http://127.0.0.1:{port}/feed"
+                    )
+        self.assertEqual(len(server.paths), _rss_helpers.MAXIMUM_RSS_FEED_REDIRECTS + 1)
+
+    def test_redirect_to_internal_address(self):
+        """The address check also applies after a redirect."""
+        with local_server() as server:
+            port = server.server_address[1]
+            server.routes["/feed"] = lambda handler: handler.send_redirect(
+                f"http://internal.example.org:{port}/internal"
+            )
+            with fake_dns(
+                {
+                    "feed.example.org": ["127.0.0.1"],
+                    "internal.example.org": ["127.0.0.1"],
+                }
+            ):
+                with mock.patch.object(
+                    _rss_helpers, "_is_valid_feed_url", return_value=True
+                ):
+                    # Allow the first connection, refuse the second.
+                    with mock.patch.object(
+                        _rss_helpers, "_is_allowed_address", side_effect=[True, False]
+                    ):
+                        with self.assertRaises(requests.exceptions.ConnectionError):
+                            _rss_helpers._download_feed_and_response(
+                                f"http://feed.example.org:{port}/feed"
+                            )
+        self.assertEqual(server.paths, ["/feed"])
