@@ -1,5 +1,7 @@
 Security: RSS tile: validate the feed url and the links in the feed, and download the feed with a size limit and timeout, as the RSS portlet in ``plone.app.portlets`` does.
 When downloading, only connect to public IP addresses: a host name may pass the url validator, but still resolve to an internal address.
+Follow at most 3 redirects, and only to urls that pass the url validator.
+The new url is logged, so you can update the feed url in the tile.
 Also limit the number of feeds kept in memory, and fix the reload timeout so the feed is not downloaded again on every request.
 The reload timeout must be at least 5 minutes, configurable with environment variable ``MINIMUM_RSS_FEED_RELOAD_TIMEOUT_MINUTES``.
 Only download the feed when the tile is rendered in a subrequest, as part of a layout, or when the user may edit the context.

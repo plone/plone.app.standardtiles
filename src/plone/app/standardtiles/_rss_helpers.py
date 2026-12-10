@@ -18,6 +18,7 @@ from urllib3.exceptions import NameResolutionError
 from urllib3.exceptions import NewConnectionError
 from urllib3.util.connection import allowed_gai_family
 from urllib3.util.connection import create_connection
+from urllib.parse import urljoin
 from urllib.parse import urlsplit
 from zope.interface import Invalid
 
@@ -29,6 +30,12 @@ import sys
 
 # Try downloading at most this amount of bytes:
 MAXIMUM_RSS_FEED_SIZE_BYTES = int(os.getenv("MAXIMUM_RSS_FEED_SIZE_BYTES", 1000000))
+
+# Follow at most this number of redirects when downloading a feed.
+MAXIMUM_RSS_FEED_REDIRECTS = 3
+
+# Read the response in pieces of this size.  This is not the size limit.
+_READ_CHUNK_SIZE = 65536
 
 logger = getLogger(__name__)
 
@@ -295,7 +302,8 @@ def _download_feed_and_response(url, limit=MAXIMUM_RSS_FEED_SIZE_BYTES, headers=
     """
     if limit <= 0:
         raise ValueError("You must pass a limit for the number of bytes.")
-    # Don't allow redirects.  Otherwise that could circumvent our url validator.
+    # Follow redirects ourselves, so we can check each new url with the
+    # url validator, and limit their number.
     # A connect and read timeout of slightly more than 3 seconds is recommended.
     # See https://docs.python-requests.org/en/latest/user/advanced/#timeouts
     # Only connect to global IP addresses.  The url validator only checks
@@ -304,32 +312,43 @@ def _download_feed_and_response(url, limit=MAXIMUM_RSS_FEED_SIZE_BYTES, headers=
         adapter = _GlobalOnlyAdapter(max_retries=0)
         session.mount("http://", adapter)
         session.mount("https://", adapter)
-        return _read_response(
-            session.get(
+        for _redirects in range(MAXIMUM_RSS_FEED_REDIRECTS + 1):
+            response = session.get(
                 url, stream=True, allow_redirects=False, timeout=3.5, headers=headers
-            ),
-            limit,
-        )
+            )
+            if not response.is_redirect:
+                return _read_response(response, limit)
+            location = urljoin(response.url, response.headers["Location"])
+            response.close()
+            if not _is_valid_feed_url(location):
+                raise ValueError(f"Feed {url} redirects to refused url {location}")
+            logger.info(
+                "Feed %s redirects to %s.  Consider using the new url.", url, location
+            )
+            url = location
+        raise ValueError(f"Too many redirects for feed {url}")
 
 
 def _read_response(response, limit):
     """Read the content of a streaming response, with a size limit."""
     response.raise_for_status()
-    chunk = b""
     if response.status_code == 304:
         # not modified
-        return chunk, response
+        return b"", response
 
     # Check the content length header, if it exists.
     length = response.headers.get("Content-Length")
     if length and int(length) > limit:
         raise ValueError("Content-Length header too large")
 
-    # Try to read at most until limit plus 1 bytes.  We may get less, which
-    # is fine.  If we get more than the limit, then we refuse: we don't want
-    # to load a multi Gigabyte file.  Note that internally this may very
-    # well use multiple chunked requests.
-    for chunk in response.iter_content(limit + 1):
-        if len(chunk) > limit:
+    # Read the content in pieces, and stop as soon as we get more than the
+    # limit: we don't want to load a multi Gigabyte file.  A piece may be
+    # smaller than the requested size, for example one piece per chunk with
+    # chunked transfer encoding, so we must count the total.
+    content = bytearray()
+    for chunk in response.iter_content(_READ_CHUNK_SIZE):
+        content += chunk
+        if len(content) > limit:
+            response.close()
             raise ValueError("Downloaded too much content.")
-    return chunk, response
+    return bytes(content), response
