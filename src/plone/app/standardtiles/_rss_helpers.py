@@ -234,7 +234,8 @@ class _GlobalOnlyConnectionMixin:
                     source_address=self.source_address,
                     socket_options=self.socket_options,
                 )
-            except TimeoutError as e:
+            except socket.timeout as e:
+                # On Python 3.10+ this is the same as TimeoutError.
                 err = ConnectTimeoutError(
                     self,
                     f"Connection to {self.host} timed out. "
