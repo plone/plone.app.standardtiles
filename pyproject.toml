@@ -39,6 +39,7 @@ maintainers = [
 ]
 dependencies = [
     "Zope",
+    "feedparser",
     "plone.api>=2.3.0",
     "plone.app.blocks",
     "plone.app.tiles>=4.0.0",
@@ -46,6 +47,7 @@ dependencies = [
     "plone.subrequest",
     "plone.tiles>=1.8.0",
     "requests",
+    "urllib3>=2",
 ]
 keywords = ["tiles", "content", "plone"]
 
@@ -58,6 +60,7 @@ test = [
     "plone.app.dexterity",
     "plone.app.discussion",
     "plone.app.testing",
+    "plone.restapi",
 ]
 attachment = ["plone.formwidget.multifile>=2.0"]
 

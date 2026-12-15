@@ -1,3 +1,4 @@
+from AccessControl import getSecurityManager
 from Acquisition import aq_parent
 from operator import itemgetter
 from plone import api
@@ -33,6 +34,11 @@ try:
 except ImportError:
     # plone.app.discussion is optional since Plone 6.1.
     IConversation = None
+
+try:
+    from plone.rest.interfaces import IService
+except ImportError:
+    IService = None
 
 
 def uuidToObject(uuid):
@@ -169,25 +175,43 @@ class ExistingContentTile(Tile):
     @memoize
     def content_view(self):
         context = self.content_context
-        if context is not None:
-            try:
-                return api.content.get_view(
-                    name=self.content_view_name, context=context, request=self.request
-                )
-            except api.exc.InvalidParameterError:
-                # view is not yet created
-                pass
+        name = self.content_view_name
+        if context is None or not name:
+            return None
+        try:
+            view = api.content.get_view(
+                name=name, context=context, request=self.request
+            )
+        except api.exc.InvalidParameterError:
+            # view is not yet created
+            return None
+        # A REST service is no display view.  This should not be possible,
+        # because we only accept names from the vocabulary, but let's be sure.
+        if IService is not None and IService.providedBy(view):
+            return None
+        # api.content.get_view does not check permissions, so we do that.
+        try:
+            allowed = getSecurityManager().validate(context, context, name, view)
+        except Unauthorized:
+            allowed = False
+        if not allowed:
+            return None
+        return view
 
     @property
     def content_view_name(self):
         context = self.content_context
-        if context is not None:
-            # note: "view_template" is None during tests with missing parameter
-            if self.data.get("view_template") in ["default_layout", None]:
-                return context.getLayout()
-            else:
-                return self.data.get("view_template")
-        return ""
+        if context is None:
+            return ""
+        name = self.data.get("view_template")
+        # note: "view_template" is None during tests with missing parameter
+        if name in ["default_layout", None]:
+            return context.getLayout()
+        # The tile data may come from the request, so only accept the views
+        # that an editor can choose from.
+        if name not in availableContentViewsVocabulary(context):
+            return ""
+        return name
 
     _marker = dict()
 

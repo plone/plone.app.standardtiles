@@ -1,0 +1,4 @@
+Security: the existing content tile only uses views from the "Available Content Views" vocabulary, and checks the permission of the view.
+The content listing tile only uses views from the "Available Listing Views" vocabulary.
+The raw embed and HTML tiles no longer take their html from a direct POST request.
+[maurits]

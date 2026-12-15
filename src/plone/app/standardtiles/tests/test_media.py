@@ -115,8 +115,10 @@ class ContentTileTests(TestCase):
             + quote(tile_title),
         )
         contents = self.unprivileged_browser.contents
-        self.assertTrue(tile_title in contents)
-        self.assertTrue(html_snippet in contents)
+        self.assertIn("tile-id-hello", contents)
+        # The snippet is not taken from the request, not even from a POST.
+        # A layout renders the tile with a subrequest: see test_tile_security.
+        self.assertNotIn(html_snippet, contents)
 
     def test_navigation_tile(self):
         """The navigation tree tile displays a navigation tree for the context
@@ -182,27 +184,59 @@ class ContentTileTests(TestCase):
         self.browser.getLink(index=1).click()
         self.assertEqual(self.browser.contents, "Foobar!")
 
-    def test_rss_tile(self):
-        """This tile shows the first five items in a RSS feed."""
-        # Use the RSS stored in the test directory, this way we don't have an
-        # external dependency.
-        dirname = os.path.dirname(test_dir.__file__)
-        path = "file://{}".format(os.path.join(dirname, "RSS.xml"))
-
-        # Create the RSS tile, with the local RSS URI:
-        self.unprivileged_browser.open(
+    def rss_tile_url(self, url):
+        return (
             self.portalURL
             + "/@@plone.app.standardtiles.rss/unique?url="
-            + quote(path)
+            + quote(url)
             + "&portlet_title=TEST_RSS_TILE"
         )
 
-        self.assertIn("TEST_RSS_TILE", self.unprivileged_browser.contents)
+    def test_rss_tile(self):
+        """This tile shows the first five items in a RSS feed."""
+        from plone.app.standardtiles import rss
+        from unittest import mock
 
+        dirname = os.path.dirname(test_dir.__file__)
+        with open(os.path.join(dirname, "RSS.xml"), "rb") as myfile:
+            data = myfile.read()
+        response = mock.Mock(status_code=200, headers={})
+        # Do not make a real request, but serve the RSS stored in the test
+        # directory, this way we don't have an external dependency.
+        # The editor may see it directly, like in the Mosaic editor.
+        with mock.patch.object(
+            rss, "_download_feed_and_response", return_value=(data, response)
+        ) as download:
+            self.browser.open(self.rss_tile_url("https://example.org/RSS"))
+        download.assert_called_once()
+        self.assertIn("TEST_RSS_TILE", self.browser.contents)
         self.assertIn(
             ' href="http://localhost:55440/plone/doc-one"',
-            self.unprivileged_browser.contents,
+            self.browser.contents,
         )
+
+    def test_rss_tile_anonymous(self):
+        """Anonymous users cannot make us download a feed.
+
+        They only see the feed when the tile is rendered in a subrequest,
+        as part of a layout.  See test_rss.py.
+        """
+        from plone.app.standardtiles import rss
+        from unittest import mock
+
+        with mock.patch.object(rss, "_download_feed_and_response") as download:
+            self.unprivileged_browser.open(self.rss_tile_url("https://example.org/RSS"))
+        download.assert_not_called()
+        self.assertNotIn("TEST_RSS_TILE", self.unprivileged_browser.contents)
+
+    def test_rss_tile_file_url(self):
+        """We must not read files from the file system."""
+        dirname = os.path.dirname(test_dir.__file__)
+        path = "file://{}".format(os.path.join(dirname, "RSS.xml"))
+        # Not even an editor.
+        self.browser.open(self.rss_tile_url(path))
+        self.assertNotIn("TEST_RSS_TILE", self.browser.contents)
+        self.assertNotIn("doc-one", self.browser.contents)
 
     def test_html_tile_unicode(self):
         tile = HTMLTile(self.portal, self.layer["request"])
