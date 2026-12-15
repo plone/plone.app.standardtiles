@@ -1,0 +1,2 @@
+Support Python 3.9 again, so Plone 6.0 on Python 3.9 can get the security fixes.
+[maurits]

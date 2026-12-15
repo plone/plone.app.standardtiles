@@ -1,13 +1,24 @@
+from AccessControl import getSecurityManager
 from DateTime import DateTime
+from DateTime.interfaces import DateTimeError
+from io import BytesIO
+from logging import getLogger
 from plone.app.standardtiles import PloneMessageFactory as _
+from plone.app.standardtiles._rss_helpers import _download_feed_and_response
+from plone.app.standardtiles._rss_helpers import _is_valid_feed_url
+from plone.app.standardtiles._rss_helpers import _rss_feed_url_validator
+from plone.app.standardtiles._rss_helpers import _safe_link
+from plone.subrequest.interfaces import ISubRequest
 from plone.supermodel.model import Schema
 from plone.tiles.tile import Tile
 from zope import schema
 from zope.component import getMultiAdapter
 from zope.interface import implementer
 from zope.interface import Interface
+from zope.interface import Invalid
 
 import feedparser
+import os
 import time
 
 # Accept these bozo_exceptions encountered by feedparser when parsing
@@ -17,6 +28,19 @@ ACCEPTED_FEEDPARSER_EXCEPTIONS = (feedparser.CharacterEncodingOverride,)
 
 # store the feeds here (which means in RAM)
 FEED_DATA = {}  # url: ({date, title, url, itemlist})
+
+# Keep at most this many feeds in FEED_DATA.  The url comes from the tile
+# data, which may come from the request, so we must not let this grow forever.
+MAXIMUM_RSS_FEEDS = int(os.getenv("MAXIMUM_RSS_FEEDS", 100))
+
+# Reload a feed at most once every this many minutes.  The timeout may come
+# from the request, so we must not let a visitor make us download a feed on
+# every request.
+MINIMUM_RSS_FEED_RELOAD_TIMEOUT_MINUTES = int(
+    os.getenv("MINIMUM_RSS_FEED_RELOAD_TIMEOUT_MINUTES", 5)
+)
+
+logger = getLogger(__name__)
 
 
 class IRSSTile(Schema):
@@ -42,6 +66,7 @@ class IRSSTile(Schema):
         title=_("URL of RSS feed"),
         description=_("Link of the RSS feed to display."),
         required=True,
+        constraint=_rss_feed_url_validator,
         default="",
     )
 
@@ -49,6 +74,7 @@ class IRSSTile(Schema):
         title=_("Feed reload timeout"),
         description=_("Time in minutes after which the feed should be " "reloaded."),
         required=True,
+        min=MINIMUM_RSS_FEED_RELOAD_TIMEOUT_MINUTES,
         default=100,
     )
 
@@ -73,14 +99,47 @@ class RSSTile(Tile):
         may not be using KSS."""
         self.deferred_update()
 
+    def _may_fetch(self):
+        """May this request make us download the feed?
+
+        The tile data, including the url, comes from the query string, so
+        anyone can call the tile with any url.  Only trust it when:
+
+        - This is a subrequest.  This is how plone.app.blocks renders the
+          tiles of a (Mosaic) layout, which an editor has stored.
+        - The user may edit the context.  This is the case when the tile is
+          shown in the Mosaic editor.
+        """
+        if ISubRequest.providedBy(self.request):
+            return True
+        return bool(
+            getSecurityManager().checkPermission("Modify portal content", self.context)
+        )
+
     def _getFeed(self):
         """return a feed object but do not update it"""
-        feed = FEED_DATA.get(self.data.get("url"), None)
+        url = self.data.get("url") or ""
+        # The timeout may come from the request, and may not have been
+        # validated against the schema.
+        timeout = max(
+            self.data.get("timeout") or 100, MINIMUM_RSS_FEED_RELOAD_TIMEOUT_MINUTES
+        )
+        if not self._may_fetch():
+            # Do not download anything, and do not store anything.
+            # RSSFeed refuses to load an empty url.
+            return RSSFeed("", timeout)
+        if not _is_valid_feed_url(url):
+            # The tile data may come from the request, so we cannot trust it.
+            # Do not store this feed, otherwise FEED_DATA can be filled with
+            # junk.  RSSFeed refuses to load it.
+            return RSSFeed(url, timeout)
+        feed = FEED_DATA.get(url, None)
         if feed is None:
+            # Make room by removing the oldest feeds.
+            while FEED_DATA and len(FEED_DATA) >= MAXIMUM_RSS_FEEDS:
+                del FEED_DATA[next(iter(FEED_DATA))]
             # create it
-            feed = FEED_DATA[self.data.get("url")] = RSSFeed(
-                self.data.get("url"), self.data.get("timeout") or 100
-            )
+            feed = FEED_DATA[url] = RSSFeed(url, timeout)
         return feed
 
     @property
@@ -96,7 +155,7 @@ class RSSTile(Tile):
     @property
     def feedlink(self):
         """return rss url of feed for portlet"""
-        return self.data.get("url").replace("http://", "feed://")
+        return self._getFeed().feed_link
 
     @property
     def title(self):
@@ -179,6 +238,8 @@ class RSSFeed:
         self._failed = False  # does it fail at the last update?
         self._last_update_time_in_minutes = 0  # when was the feed updated?
         self._last_update_time = None  # time as DateTime or Nonw
+        self._etag = None
+        self._modified = None
 
     @property
     def last_update_time_in_minutes(self):
@@ -206,65 +267,110 @@ class RSSFeed:
     @property
     def needs_update(self):
         """Check if this feed needs updating."""
-        now = time.time() / 6
+        now = time.time() / 60
         return (self.last_update_time_in_minutes + self.timeout) < now
 
     def update(self):
         """Update this feed."""
         now = time.time() / 60  # time in minutes
 
-        # check for failure and retry
-        if self.update_failed:
-            if (self.last_update_time_in_minutes + self.FAILURE_DELAY) < now:
-                return self._retrieveFeed()
-            else:
-                return False
+        try:
+            # check for failure and retry
+            if self.update_failed:
+                if (self.last_update_time_in_minutes + self.FAILURE_DELAY) < now:
+                    return self._retrieveFeed()
+                else:
+                    return False
 
-        # check for regular update
-        if self.needs_update:
-            return self._retrieveFeed()
+            # check for regular update
+            if self.needs_update:
+                return self._retrieveFeed()
+        except Exception:
+            self._loaded = True
+            self._failed = True
+            logger.exception("failed to update RSS feed %s", self.url)
+            return False
 
         return self.ok
+
+    def _buildItemDict(self, item):
+        itemdict = {
+            "title": item.title,
+            "url": _safe_link(item.links[0]["href"]),
+            "summary": item.get("description", ""),
+        }
+        for key in ("updated", "published"):
+            if hasattr(item, key):
+                try:
+                    itemdict[key] = DateTime(getattr(item, key))
+                except DateTimeError:
+                    # It's okay to drop it because in the template,
+                    # this is checked with ``exists:``
+                    pass
+        return itemdict
 
     def _retrieveFeed(self):
         """Do the actual work and try to retrieve the feed."""
         url = self.url
+        if url:
+            # Prevent loading local files, urls on the local network,
+            # a feed passed as string, and other possible hacks.
+            try:
+                _rss_feed_url_validator(url)
+            except Invalid:
+                logger.warning("Refusing to load RSS url %r", url)
+                url = ""
         if url != "":
             self._last_update_time_in_minutes = time.time() / 60
             self._last_update_time = DateTime()
-            d = feedparser.parse(url)
-            if d.bozo == 1 and not isinstance(
-                d.get("bozo_exception"), ACCEPTED_FEEDPARSER_EXCEPTIONS
-            ):
-                self._loaded = True  # we tried at least but have a failed load
-                self._failed = True
-                return False
-            self._title = d.feed.title
-            self._siteurl = d.feed.link
-            self._items = []
+            headers = {}
+            if self._modified:
+                headers["If-Modified-Since"] = self._modified
+            if self._etag:
+                headers["If-None-Match"] = self._etag
+            # Do not pass the url to feedparser: it would happily read local
+            # files, follow redirects, and download a feed of any size.
+            # So we first download it ourselves, then pass the contents.
+            contents, response = _download_feed_and_response(url, headers=headers)
+            # If the response was 304, nothing changed!
+            # So we don't even need to ask feedparser to parse the contents.
+            if response.status_code != 304:
+                # lowercase all of the HTTP headers for comparisons per
+                # RFC 2616.  That is what feedparser does when it loads a url.
+                response_headers = {k.lower(): v for k, v in response.headers.items()}
+                d = feedparser.parse(
+                    BytesIO(contents), response_headers=response_headers
+                )
+                if getattr(d, "bozo", 0) == 1 and not isinstance(
+                    d.get("bozo_exception"), ACCEPTED_FEEDPARSER_EXCEPTIONS
+                ):
+                    self._loaded = True  # we tried at least but have a failed load
+                    self._failed = True
+                    logger.info(
+                        "failed to update RSS feed %s", d.get("bozo_exception", None)
+                    )
+                    return False
 
-            for item in d["items"]:
-                try:
-                    link = item.links[0]["href"]
-                    itemdict = {
-                        "title": item.title,
-                        "url": link,
-                        "summary": item.get("description", ""),
-                    }
-                    if hasattr(item, "updated"):
-                        itemdict["updated"] = DateTime(item.updated)
-                    if hasattr(item, "published"):
-                        itemdict["published"] = DateTime(item.published)
-                except AttributeError:
-                    continue
-                self._items.append(itemdict)
+                self._etag = response.headers.get("etag", None)
+                self._modified = response.headers.get("last-modified", None)
+                self._title = d.feed.get("title", "")
+                self._siteurl = _safe_link(d.feed.get("link", ""))
+                if self._siteurl == "#":
+                    self._siteurl = ""
+
+                self._items = []
+                for item in d["items"]:
+                    try:
+                        itemdict = self._buildItemDict(item)
+                    except (AttributeError, IndexError, KeyError):
+                        continue
+                    self._items.append(itemdict)
             self._loaded = True
             self._failed = False
             return True
 
         self._loaded = True
-        self._failed = True  # no url set means failed
-        # no url set, although that actually should not really happen
+        self._failed = True  # no (valid) url set means failed
         return False
 
     @property

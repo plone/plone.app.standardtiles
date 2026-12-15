@@ -256,6 +256,10 @@ class ContentListingTile(Tile):
         results.b_start_str = self.b_start_str
 
         view = self.view_template or "listing_view"
+        # The tile data may come from the request, so only accept the views
+        # that an editor can choose from.
+        if view not in availableListingViewsVocabulary(self.context):
+            view = "listing_view"
         options = dict(original_context=self.context)
         alsoProvides(self.request, IContentListingTileLayer)
         return getMultiAdapter((results, self.request), name=view)(**options)

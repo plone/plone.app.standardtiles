@@ -2,6 +2,7 @@ from AccessControl import getSecurityManager
 from Acquisition import aq_chain
 from Acquisition import aq_inner
 from plone.app.layout.navigation.interfaces import INavigationRoot
+from plone.subrequest.interfaces import ISubRequest
 from z3c.form.interfaces import IFieldWidget
 from zope.component import getMultiAdapter
 from zope.component import queryUtility
@@ -53,3 +54,20 @@ def isVisible(name, omitted):
     if isinstance(value, str):
         return value == "false"
     return not bool(value)
+
+
+def is_untrusted_post(request):
+    """Is this a POST (or other non-GET) request directly to a tile?
+
+    plone.tiles ignores the fields marked with ``ignore_querystring`` only on
+    GET requests.  On a POST it takes them from the form.  A form on another
+    site can make the browser of an editor send such a POST, so we must not
+    show unsafe fields (like raw html) from such a request.
+
+    Subrequests are fine: this is how plone.app.blocks renders the tiles of a
+    stored layout.  The Mosaic editor only loads tiles with GET, and saves them
+    with a POST to @@edit-tile, which does not render the tile.
+    """
+    if ISubRequest.providedBy(request):
+        return False
+    return request.get("REQUEST_METHOD", "GET") not in ("GET", "HEAD")

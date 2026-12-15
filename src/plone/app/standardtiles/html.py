@@ -1,4 +1,5 @@
 from plone.app.standardtiles import _PMF as _
+from plone.app.standardtiles.utils import is_untrusted_post
 from plone.base.utils import safe_text
 from plone.subrequest import ISubRequest
 from plone.supermodel.directives import primary
@@ -25,7 +26,11 @@ class HTMLTile(Tile):
     """
 
     def __call__(self):
-        content = self.data.get("content")
+        if is_untrusted_post(self.request):
+            # This may come from the request.  See is_untrusted_post.
+            content = None
+        else:
+            content = self.data.get("content")
         if content:
             # only transform is not rendering for layout editor
             if not self.request.get("_layouteditor") or ISubRequest.providedBy(
