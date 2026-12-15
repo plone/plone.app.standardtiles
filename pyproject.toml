@@ -10,7 +10,7 @@ requires = ["setuptools>=68.2,<83", "wheel"]
 
 [project]
 name = "plone.app.standardtiles"
-version = "4.0.1.dev0"
+version = "4.0.1"
 description = "Tiles for plone.app.blocks page composition"
 classifiers = [
     "Development Status :: 5 - Production/Stable",
